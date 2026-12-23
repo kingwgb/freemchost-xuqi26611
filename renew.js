@@ -6,13 +6,13 @@ if (!fs.existsSync('screenshots')) {
 }
 
 const DEFAULT_SERVER_URL = 'https://freemchost.com/app/servers/ab711f87-b7d6-4af1-9223-73102d0b50f4?tab=manage';
+const SERVER_UUID = 'ab711f87-b7d6-4af1-9223-73102d0b50f4';
 
-// Telegram 通知工具（支持文字 + 可选截图）
+// Telegram 文字通知
 async function sendTelegramMessage(botToken, chatId, text) {
   if (!botToken || !chatId) return;
   try {
-    const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
-    await fetch(url, {
+    await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' })
@@ -23,53 +23,67 @@ async function sendTelegramMessage(botToken, chatId, text) {
   }
 }
 
+// Telegram 截图通知
 async function sendTelegramPhoto(botToken, chatId, imagePath, caption) {
   if (!botToken || !chatId || !fs.existsSync(imagePath)) return;
   try {
     const formData = new FormData();
     formData.append('chat_id', chatId);
-    formData.append('caption', caption.slice(0, 1000));
+    formData.append('caption', (caption || '').slice(0, 1000));
     const fileBuffer = fs.readFileSync(imagePath);
     formData.append('photo', new Blob([fileBuffer], { type: 'image/png' }), 'result.png');
-    await fetch(`https://api.telegram.org/bot${botToken}/sendPhoto`, { method: 'POST', body: formData });
+    await fetch(`https://api.telegram.org/bot${botToken}/sendPhoto`, {
+      method: 'POST',
+      body: formData
+    });
     console.log('📸 TG 截图已推送！');
   } catch (err) {
     console.error('❌ TG 截图发送失败:', err.message);
   }
 }
 
-// 轻量清理非续费干扰弹窗（绝不误删 Keep your server online / 60 hours 弹窗）
+// 清理非续费干扰弹窗（保护 Keep your server online / 60 hours 续期弹窗）
 async function dismissPopupsIfPresent(page) {
   try {
-    await page.keyboard.press('Escape').catch(() => {});
     await page.evaluate(() => {
-      const bodyText = (document.body.innerText || '').toLowerCase();
-      const isRenewModal =
-        bodyText.includes('keep your server online') ||
-        bodyText.includes('60 hours') ||
-        bodyText.includes('336 hours');
-
-      // 先点 Cookie / 反馈 / 社区类按钮
+      // 1. 优先点击非续费弹窗里的跳过/拒绝按钮，让前端框架正常卸载遮罩
       const btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
       for (const btn of btns) {
         const txt = (btn.textContent || '').trim().toLowerCase();
-        const modalText = (btn.closest('[role="dialog"], .fixed, [class*="modal"]')?.innerText || '').toLowerCase();
-        if (modalText.includes('keep your server online') || modalText.includes('60 hours')) continue;
+        const modal = btn.closest('[role="dialog"], .fixed, [class*="modal"], [class*="dialog"]');
+        const modalText = (modal?.innerText || '').toLowerCase();
 
-        if (['maybe later', 'reject all', 'accept all', 'i need help'].includes(txt)) {
+        // 绝不碰续期弹窗
+        if (
+          modalText.includes('keep your server online') ||
+          modalText.includes('60 hours') ||
+          modalText.includes('336 hours') ||
+          modalText.includes('168 hours')
+        ) {
+          continue;
+        }
+
+        if (['maybe later', 'reject all', 'accept all', 'i need help', 'not now'].includes(txt)) {
           try { btn.click(); } catch (_) {}
         }
       }
 
-      // 再点非续费弹窗的关闭叉号
-      if (!isRenewModal) {
-        const closes = Array.from(document.querySelectorAll('button, [aria-label*="close" i], [aria-label*="dismiss" i]'));
-        for (const el of closes) {
-          const txt = (el.textContent || '').trim();
-          const aria = (el.getAttribute('aria-label') || '').toLowerCase();
-          if (txt === '×' || txt === '✕' || txt === 'x' || aria.includes('close') || aria.includes('dismiss')) {
-            try { el.click(); } catch (_) {}
-          }
+      // 2. 点击非续费弹窗右上角的关闭叉号
+      const closes = Array.from(document.querySelectorAll('button, [aria-label*="close" i], [aria-label*="dismiss" i]'));
+      for (const el of closes) {
+        const modal = el.closest('[role="dialog"], .fixed, [class*="modal"], [class*="dialog"]');
+        const modalText = (modal?.innerText || '').toLowerCase();
+        if (
+          modalText.includes('keep your server online') ||
+          modalText.includes('60 hours') ||
+          modalText.includes('336 hours')
+        ) {
+          continue;
+        }
+        const txt = (el.textContent || '').trim();
+        const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+        if (txt === '×' || txt === '✕' || txt === 'x' || aria.includes('close') || aria.includes('dismiss')) {
+          try { el.click(); } catch (_) {}
         }
       }
     });
@@ -77,7 +91,7 @@ async function dismissPopupsIfPresent(page) {
   await page.waitForTimeout(400);
 }
 
-// 提取 TIME UNTIL EXPIRY（适配新版 02 D / 10 H / 07 M / 17 S 卡片）
+// 精准提取 TIME UNTIL EXPIRY（适配 02 D / 10 H / 07 M / 17 S 新版卡片）
 async function getExpiryInfo(page) {
   return page.evaluate(() => {
     const all = Array.from(document.querySelectorAll('*'));
@@ -90,7 +104,7 @@ async function getExpiryInfo(page) {
       let cur = label.parentElement;
       for (let i = 0; i < 4 && cur; i++) {
         const t = cur.innerText || '';
-        if (/\b\d{1,2}\s*\n?\s*D\b/i.test(t) && /\b\d{1,2}\s*\n?\s*H\b/i.test(t)) {
+        if (/\b\d{1,2}\s*[\r\n\s]+D\b/i.test(t) && /\b\d{1,2}\s*[\r\n\s]+H\b/i.test(t)) {
           cardText = t;
           break;
         }
@@ -98,7 +112,11 @@ async function getExpiryInfo(page) {
       }
     }
 
-    const src = cardText || document.body.innerText || '';
+    const src = cardText || '';
+    if (!src) {
+      return { text: '未知', totalMinutes: -1 };
+    }
+
     const dM = src.match(/(\d{1,3})\s*[\r\n]+\s*D(?:\s|$|[\r\n])/i) || src.match(/\b(\d{1,3})\s*d\b/i);
     const hM = src.match(/(\d{1,3})\s*[\r\n]+\s*H(?:\s|$|[\r\n])/i) || src.match(/\b(\d{1,3})\s*h\b/i);
     const mM = src.match(/(\d{1,3})\s*[\r\n]+\s*M(?:\s|$|[\r\n])/i) || src.match(/\b(\d{1,3})\s*m\b/i);
@@ -110,6 +128,7 @@ async function getExpiryInfo(page) {
     const d = dM ? parseInt(dM[1], 10) : 0;
     const h = hM ? parseInt(hM[1], 10) : 0;
     const m = mM ? parseInt(mM[1], 10) : 0;
+
     return {
       text: `${d}天 ${h}小时 ${m}分钟`,
       totalMinutes: d * 24 * 60 + h * 60 + m
@@ -131,6 +150,56 @@ async function ensureBillingTab(page) {
     await billingLocator.click({ force: true }).catch(() => {});
     await page.waitForTimeout(1500);
   }
+}
+
+// 加载目标服务器页面（内置 Couldn't load this server 重试 + 列表卡片兜底）
+async function openServerPageWithRetry(page, serverPageUrl) {
+  console.log('📂 访问目标服务器页面:', serverPageUrl);
+  await page.goto(serverPageUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+
+  for (let retry = 0; retry < 3; retry++) {
+    await page.waitForTimeout(3000);
+    await dismissPopupsIfPresent(page);
+
+    const state = await page.evaluate(() => {
+      const t = (document.body.innerText || '').toLowerCase();
+      return {
+        failed: t.includes("couldn't load this server") || t.includes('use of vpns is not permitted'),
+        ready: t.includes('billing') || t.includes('renew now') || t.includes('time until expiry')
+      };
+    });
+
+    if (state.ready && !state.failed) {
+      return true;
+    }
+
+    console.log(`⚠️ 页面未正常加载（第 ${retry + 1}/3 次），清理弹窗后刷新重试...`);
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+  }
+
+  // 兜底：回到 /app 通过服务器卡片点击进入
+  console.log('🔄 尝试回到 /app 通过服务器卡片进入...');
+  await page.goto('https://freemchost.com/app', { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await page.waitForTimeout(2500);
+  await dismissPopupsIfPresent(page);
+
+  const uuidLink = page.locator(`a[href*="${SERVER_UUID}"]`).first();
+  if (await uuidLink.count()) {
+    await uuidLink.click({ force: true });
+    await page.waitForTimeout(3500);
+    await dismissPopupsIfPresent(page);
+    return true;
+  }
+
+  const firstLink = page.locator('a[href*="/app/servers/"]').first();
+  if (await firstLink.count()) {
+    await firstLink.click({ force: true });
+    await page.waitForTimeout(3500);
+    await dismissPopupsIfPresent(page);
+    return true;
+  }
+
+  return false;
 }
 
 (async () => {
@@ -171,18 +240,18 @@ async function ensureBillingTab(page) {
   try {
     console.log('🚀 打开登录页...');
     await page.goto('https://freemchost.com/login', { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForTimeout(1500);
     await page.fill('input[type="email"], input[name="email"]', email);
     await page.fill('input[type="password"], input[name="password"]', password);
+
     await Promise.all([
       page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {}),
       page.click('button[type="submit"]')
     ]);
-    await page.waitForTimeout(2500);
+    await page.waitForTimeout(3000);
     console.log('✅ 登录完成，当前 URL:', page.url());
 
-    console.log('📂 访问目标服务器页面:', serverPageUrl);
-    await page.goto(serverPageUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    await page.waitForTimeout(2500);
+    await openServerPageWithRetry(page, serverPageUrl);
 
     for (let i = 0; i < 3; i++) {
       await dismissPopupsIfPresent(page);
@@ -193,6 +262,14 @@ async function ensureBillingTab(page) {
 
     const beforeInfo = await getExpiryInfo(page);
     console.log(`📌 续期前剩余时间: ${beforeInfo.text}`);
+
+    // 若页面依然报错加载失败，直接退出并推送截图
+    const pageFailed = await page.evaluate(() =>
+      (document.body.innerText || '').toLowerCase().includes("couldn't load this server")
+    );
+    if (pageFailed) {
+      throw new Error("页面持续显示 Couldn't load this server（请检查当前代理节点 NODE_LINK 是否被风控）");
+    }
 
     const renewBtn = page.getByRole('button', { name: /renew now/i }).first();
     if (await renewBtn.count()) {
@@ -207,7 +284,7 @@ async function ensureBillingTab(page) {
     const bodyTextAfterOpen = (await page.evaluate(() => document.body.innerText || '')).toLowerCase();
     const isLocked = bodyTextAfterOpen.includes('46h before expiry') || bodyTextAfterOpen.includes('come back later');
 
-    // 尝试点击 60 hours 选项（兼容整张卡片/按钮/单选）
+    // 尝试点击 60 hours 选项
     const option60 = page.locator('button, [role="button"], label, div').filter({ hasText: /60\s*hours/i }).last();
     let clicked60 = false;
     if (await option60.count()) {
@@ -217,7 +294,7 @@ async function ensureBillingTab(page) {
       console.log('👉 已点击 60 hours 选项');
     }
 
-    // 如果弹窗里有独立的确认/提交/续期按钮，尝试点击
+    // 若弹窗有独立确认/提交按钮，一并触发
     const confirmBtn = page
       .locator('button')
       .filter({ hasText: /^(confirm|renew|claim|activate|continue|submit)(\s+now)?$/i })
@@ -229,8 +306,9 @@ async function ensureBillingTab(page) {
 
     await page.waitForTimeout(5000);
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
-    await page.waitForTimeout(2500);
+    await page.waitForTimeout(3000);
     await dismissPopupsIfPresent(page);
+    await ensureBillingTab(page);
 
     const afterInfo = await getExpiryInfo(page);
     console.log(`📌 续期后剩余时间: ${afterInfo.text}`);
@@ -241,7 +319,7 @@ async function ensureBillingTab(page) {
     const increased =
       beforeInfo.totalMinutes >= 0 &&
       afterInfo.totalMinutes >= 0 &&
-      afterInfo.totalMinutes - beforeInfo.totalMinutes >= 30 * 60; // 至少增加 30 小时才算真实续期
+      afterInfo.totalMinutes - beforeInfo.totalMinutes >= 30 * 60;
 
     if (increased) {
       const msg = `🎉 <b>Freemchost 续期成功！</b>\n续期前: <b>${beforeInfo.text}</b>\n续期后: <b>${afterInfo.text}</b>`;
