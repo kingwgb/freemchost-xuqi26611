@@ -10,80 +10,83 @@ const SERVER_UUID = 'ab711f87-b7d6-4af1-9223-73102d0b50f4';
 
 async function sendTelegramMessage(botToken, chatId, text) {
   if (!botToken || !chatId) return;
-  try {
-    await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' })
-    });
-    console.log('📢 TG 通知已发送！');
-  } catch (err) {
-    console.error('❌ TG 通知发送失败:', err.message);
+  for (let i = 0; i < 2; i++) {
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' }),
+        signal: AbortSignal.timeout(15000)
+      });
+      if (res.ok) {
+        console.log('📢 TG 通知已发送！');
+        return;
+      }
+    } catch (err) {
+      if (i === 1) console.error('❌ TG 通知发送失败:', err.message);
+    }
   }
 }
 
 async function sendTelegramPhoto(botToken, chatId, imagePath, caption) {
   if (!botToken || !chatId || !fs.existsSync(imagePath)) return;
-  try {
-    const formData = new FormData();
-    formData.append('chat_id', chatId);
-    formData.append('caption', (caption || '').slice(0, 1000));
-    const fileBuffer = fs.readFileSync(imagePath);
-    formData.append('photo', new Blob([fileBuffer], { type: 'image/png' }), 'result.png');
-    await fetch(`https://api.telegram.org/bot${botToken}/sendPhoto`, {
-      method: 'POST',
-      body: formData
-    });
-    console.log('📸 TG 截图已推送！');
-  } catch (err) {
-    console.error('❌ TG 截图发送失败:', err.message);
+  for (let i = 0; i < 2; i++) {
+    try {
+      const formData = new FormData();
+      formData.append('chat_id', chatId);
+      formData.append('caption', (caption || '').slice(0, 1000));
+      const fileBuffer = fs.readFileSync(imagePath);
+      formData.append('photo', new Blob([fileBuffer], { type: 'image/png' }), 'result.png');
+      const res = await fetch(`https://api.telegram.org/bot${botToken}/sendPhoto`, {
+        method: 'POST',
+        body: formData,
+        signal: AbortSignal.timeout(25000)
+      });
+      if (res.ok) {
+        console.log('📸 TG 截图已推送！');
+        return;
+      }
+    } catch (err) {
+      if (i === 1) console.error('❌ TG 截图发送失败:', err.message);
+    }
   }
 }
 
-// 仅清理非续费干扰弹窗（绝不碰 Keep your server online / 60 hours 弹窗）
+// 清理 Discord / Feedback / Cookie 弹窗（绝不碰 Keep your server online 续期弹窗）
 async function dismissPopupsIfPresent(page) {
-  try {
-    await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
-      for (const btn of btns) {
-        const txt = (btn.textContent || '').trim().toLowerCase();
-        const modal = btn.closest('[role="dialog"], .fixed, [class*="modal"], [class*="dialog"]');
-        const modalText = (modal?.innerText || '').toLowerCase();
-
-        if (
-          modalText.includes('keep your server online') ||
-          modalText.includes('60 hours') ||
-          modalText.includes('336 hours') ||
-          modalText.includes('168 hours')
-        ) {
-          continue;
-        }
-
-        if (['maybe later', 'reject all', 'accept all', 'i need help', 'not now'].includes(txt)) {
-          try { btn.click(); } catch (_) {}
+  for (let round = 0; round < 2; round++) {
+    try {
+      const maybeLater = page.locator('button, a, [role="button"]').filter({ hasText: /^maybe later$/i });
+      const count = await maybeLater.count();
+      for (let i = 0; i < count; i++) {
+        const loc = maybeLater.nth(i);
+        const modalText = (await loc.locator('xpath=ancestor::*[contains(@class,"modal") or @role="dialog" or contains(@class,"fixed")][1]').innerText().catch(() => '')).toLowerCase();
+        if (modalText.includes('keep your server online') || modalText.includes('60 hours')) continue;
+        if (await loc.isVisible().catch(() => false)) {
+          await loc.click({ force: true, timeout: 2000 }).catch(() => {});
+          await page.waitForTimeout(300);
         }
       }
 
-      const closes = Array.from(document.querySelectorAll('button, [aria-label*="close" i], [aria-label*="dismiss" i]'));
-      for (const el of closes) {
-        const modal = el.closest('[role="dialog"], .fixed, [class*="modal"], [class*="dialog"]');
-        const modalText = (modal?.innerText || '').toLowerCase();
-        if (
-          modalText.includes('keep your server online') ||
-          modalText.includes('60 hours') ||
-          modalText.includes('336 hours')
-        ) {
-          continue;
+      await page.evaluate(() => {
+        const btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
+        for (const btn of btns) {
+          const txt = (btn.textContent || '').trim().toLowerCase();
+          const modal = btn.closest('[role="dialog"], .fixed, [class*="modal"], [class*="dialog"]');
+          const modalText = (modal?.innerText || '').toLowerCase();
+          if (modalText.includes('keep your server online') || modalText.includes('60 hours') || modalText.includes('336 hours')) {
+            continue;
+          }
+          if (['reject all', 'accept all', 'i need help', 'not now'].includes(txt)) {
+            try { btn.click(); } catch (_) {}
+          }
         }
-        const txt = (el.textContent || '').trim();
-        const aria = (el.getAttribute('aria-label') || '').toLowerCase();
-        if (txt === '×' || txt === '✕' || txt === 'x' || aria.includes('close') || aria.includes('dismiss')) {
-          try { el.click(); } catch (_) {}
-        }
-      }
-    });
-  } catch (_) {}
-  await page.waitForTimeout(400);
+      });
+
+      await page.keyboard.press('Escape').catch(() => {});
+    } catch (_) {}
+    await page.waitForTimeout(400);
+  }
 }
 
 // 精准提取 TIME UNTIL EXPIRY
@@ -130,13 +133,32 @@ async function getExpiryInfo(page) {
   });
 }
 
-async function isOnServerManagePage(page) {
+// 切到左侧边栏的 Billing & lifecycle
+async function openBillingLifecycle(page) {
+  for (let i = 0; i < 3; i++) {
+    await dismissPopupsIfPresent(page);
+    const renewVisible = await page.getByRole('button', { name: /renew now/i }).first().isVisible().catch(() => false);
+    if (renewVisible) return true;
+
+    const billingLink = page.locator('a, button, [role="button"]').filter({ hasText: /billing\s*&\s*lifecycle|billing/i }).first();
+    if (await billingLink.count()) {
+      await billingLink.scrollIntoViewIfNeeded().catch(() => {});
+      await billingLink.click({ force: true, timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(2000);
+    } else {
+      await page.waitForTimeout(1500);
+    }
+  }
+  return page.getByRole('button', { name: /renew now/i }).first().isVisible().catch(() => false);
+}
+
+async function isOnServerPage(page) {
   return page.evaluate((uuid) => {
     const urlOk = location.href.includes(uuid) && !location.pathname.includes('/store');
     const body = (document.body.innerText || '').toLowerCase();
-    const hasRenew = body.includes('renew now') || body.includes('time until expiry') || body.includes('billing & lifecycle');
     const failed = body.includes("couldn't load this server") || body.includes('use of vpns is not permitted');
-    return urlOk && hasRenew && !failed;
+    const hasServerUi = body.includes('billing & lifecycle') || body.includes('console') || body.includes('renew now') || body.includes('time until expiry');
+    return urlOk && hasServerUi && !failed;
   }, SERVER_UUID);
 }
 
@@ -147,13 +169,12 @@ async function openServerPageStrict(page, serverPageUrl) {
     await page.waitForTimeout(3500);
     await dismissPopupsIfPresent(page);
 
-    if (await isOnServerManagePage(page)) {
+    if (await isOnServerPage(page)) {
       return true;
     }
     await page.waitForTimeout(2000);
   }
 
-  // 仅当直达失败时，回 /app 尝试点进对应 UUID 的服务器（绝不跳 Store）
   console.log('🔄 尝试从 /app 列表进入目标服务器...');
   await page.goto('https://freemchost.com/app', { waitUntil: 'domcontentloaded', timeout: 60000 });
   await page.waitForTimeout(3000);
@@ -164,7 +185,7 @@ async function openServerPageStrict(page, serverPageUrl) {
     await uuidLink.click({ force: true });
     await page.waitForTimeout(3500);
     await dismissPopupsIfPresent(page);
-    if (await isOnServerManagePage(page)) {
+    if (await isOnServerPage(page)) {
       return true;
     }
   }
@@ -255,19 +276,20 @@ async function click60HoursInModal(page) {
 
     const loaded = await openServerPageStrict(page, serverPageUrl);
     if (!loaded) {
-      throw new Error('未能进入服务器管理页（可能页面加载失败或跳到了其他页面）');
+      throw new Error('未能进入服务器页面');
+    }
+
+    const billingReady = await openBillingLifecycle(page);
+    if (!billingReady) {
+      throw new Error('未能切换到 Billing & lifecycle 或未找到 Renew now 按钮');
     }
 
     const beforeInfo = await getExpiryInfo(page);
     console.log(`📌 续期前剩余时间: ${beforeInfo.text}`);
 
     const renewBtn = page.getByRole('button', { name: /renew now/i }).first();
-    if (await renewBtn.count()) {
-      await renewBtn.scrollIntoViewIfNeeded().catch(() => {});
-      await renewBtn.click({ force: true });
-    } else {
-      await page.getByText(/renew now/i).first().click({ force: true });
-    }
+    await renewBtn.scrollIntoViewIfNeeded().catch(() => {});
+    await renewBtn.click({ force: true, timeout: 10000 });
     console.log('👉 已点击 Renew now');
     await page.waitForTimeout(2500);
 
@@ -284,8 +306,11 @@ async function click60HoursInModal(page) {
 
     await page.waitForTimeout(5000);
 
-    // 回到目标管理页刷新核对真实剩余时间
+    // 回到目标管理页并切回 Billing & lifecycle 核对真实剩余时间
     const reloaded = await openServerPageStrict(page, serverPageUrl);
+    if (reloaded) {
+      await openBillingLifecycle(page);
+    }
     const afterInfo = reloaded ? await getExpiryInfo(page) : { text: '未知', totalMinutes: -1 };
     console.log(`📌 续期后剩余时间: ${afterInfo.text}`);
 
