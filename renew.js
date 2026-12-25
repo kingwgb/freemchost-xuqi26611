@@ -8,7 +8,6 @@ if (!fs.existsSync('screenshots')) {
 const DEFAULT_SERVER_URL = 'https://freemchost.com/app/servers/ab711f87-b7d6-4af1-9223-73102d0b50f4?tab=manage';
 const SERVER_UUID = 'ab711f87-b7d6-4af1-9223-73102d0b50f4';
 
-// Telegram 文字通知
 async function sendTelegramMessage(botToken, chatId, text) {
   if (!botToken || !chatId) return;
   try {
@@ -23,7 +22,6 @@ async function sendTelegramMessage(botToken, chatId, text) {
   }
 }
 
-// Telegram 截图通知
 async function sendTelegramPhoto(botToken, chatId, imagePath, caption) {
   if (!botToken || !chatId || !fs.existsSync(imagePath)) return;
   try {
@@ -42,18 +40,16 @@ async function sendTelegramPhoto(botToken, chatId, imagePath, caption) {
   }
 }
 
-// 清理非续费干扰弹窗（保护 Keep your server online / 60 hours 续期弹窗）
+// 仅清理非续费干扰弹窗（绝不碰 Keep your server online / 60 hours 弹窗）
 async function dismissPopupsIfPresent(page) {
   try {
     await page.evaluate(() => {
-      // 1. 优先点击非续费弹窗里的跳过/拒绝按钮，让前端框架正常卸载遮罩
       const btns = Array.from(document.querySelectorAll('button, a, div[role="button"]'));
       for (const btn of btns) {
         const txt = (btn.textContent || '').trim().toLowerCase();
         const modal = btn.closest('[role="dialog"], .fixed, [class*="modal"], [class*="dialog"]');
         const modalText = (modal?.innerText || '').toLowerCase();
 
-        // 绝不碰续期弹窗
         if (
           modalText.includes('keep your server online') ||
           modalText.includes('60 hours') ||
@@ -68,7 +64,6 @@ async function dismissPopupsIfPresent(page) {
         }
       }
 
-      // 2. 点击非续费弹窗右上角的关闭叉号
       const closes = Array.from(document.querySelectorAll('button, [aria-label*="close" i], [aria-label*="dismiss" i]'));
       for (const el of closes) {
         const modal = el.closest('[role="dialog"], .fixed, [class*="modal"], [class*="dialog"]');
@@ -91,7 +86,7 @@ async function dismissPopupsIfPresent(page) {
   await page.waitForTimeout(400);
 }
 
-// 精准提取 TIME UNTIL EXPIRY（适配 02 D / 10 H / 07 M / 17 S 新版卡片）
+// 精准提取 TIME UNTIL EXPIRY
 async function getExpiryInfo(page) {
   return page.evaluate(() => {
     const all = Array.from(document.querySelectorAll('*'));
@@ -112,14 +107,13 @@ async function getExpiryInfo(page) {
       }
     }
 
-    const src = cardText || '';
-    if (!src) {
+    if (!cardText) {
       return { text: '未知', totalMinutes: -1 };
     }
 
-    const dM = src.match(/(\d{1,3})\s*[\r\n]+\s*D(?:\s|$|[\r\n])/i) || src.match(/\b(\d{1,3})\s*d\b/i);
-    const hM = src.match(/(\d{1,3})\s*[\r\n]+\s*H(?:\s|$|[\r\n])/i) || src.match(/\b(\d{1,3})\s*h\b/i);
-    const mM = src.match(/(\d{1,3})\s*[\r\n]+\s*M(?:\s|$|[\r\n])/i) || src.match(/\b(\d{1,3})\s*m\b/i);
+    const dM = cardText.match(/(\d{1,3})\s*[\r\n]+\s*D(?:\s|$|[\r\n])/i) || cardText.match(/\b(\d{1,3})\s*d\b/i);
+    const hM = cardText.match(/(\d{1,3})\s*[\r\n]+\s*H(?:\s|$|[\r\n])/i) || cardText.match(/\b(\d{1,3})\s*h\b/i);
+    const mM = cardText.match(/(\d{1,3})\s*[\r\n]+\s*M(?:\s|$|[\r\n])/i) || cardText.match(/\b(\d{1,3})\s*m\b/i);
 
     if (!dM && !hM) {
       return { text: '未知', totalMinutes: -1 };
@@ -136,51 +130,33 @@ async function getExpiryInfo(page) {
   });
 }
 
-// 确保进入 Billing & lifecycle 视图
-async function ensureBillingTab(page) {
-  const hasRenew = await page.getByText(/renew now/i).first().isVisible().catch(() => false);
-  if (hasRenew) return;
-
-  const billingLocator = page
-    .locator('a, button, [role="tab"], [role="button"]')
-    .filter({ hasText: /billing/i })
-    .first();
-
-  if (await billingLocator.count()) {
-    await billingLocator.click({ force: true }).catch(() => {});
-    await page.waitForTimeout(1500);
-  }
+async function isOnServerManagePage(page) {
+  return page.evaluate((uuid) => {
+    const urlOk = location.href.includes(uuid) && !location.pathname.includes('/store');
+    const body = (document.body.innerText || '').toLowerCase();
+    const hasRenew = body.includes('renew now') || body.includes('time until expiry') || body.includes('billing & lifecycle');
+    const failed = body.includes("couldn't load this server") || body.includes('use of vpns is not permitted');
+    return urlOk && hasRenew && !failed;
+  }, SERVER_UUID);
 }
 
-// 加载目标服务器页面（内置 Couldn't load this server 重试 + 列表卡片兜底）
-async function openServerPageWithRetry(page, serverPageUrl) {
-  console.log('📂 访问目标服务器页面:', serverPageUrl);
-  await page.goto(serverPageUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-
-  for (let retry = 0; retry < 3; retry++) {
-    await page.waitForTimeout(3000);
+async function openServerPageStrict(page, serverPageUrl) {
+  for (let retry = 0; retry < 4; retry++) {
+    console.log(`📂 访问目标服务器页面（第 ${retry + 1}/4 次）: ${serverPageUrl}`);
+    await page.goto(serverPageUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForTimeout(3500);
     await dismissPopupsIfPresent(page);
 
-    const state = await page.evaluate(() => {
-      const t = (document.body.innerText || '').toLowerCase();
-      return {
-        failed: t.includes("couldn't load this server") || t.includes('use of vpns is not permitted'),
-        ready: t.includes('billing') || t.includes('renew now') || t.includes('time until expiry')
-      };
-    });
-
-    if (state.ready && !state.failed) {
+    if (await isOnServerManagePage(page)) {
       return true;
     }
-
-    console.log(`⚠️ 页面未正常加载（第 ${retry + 1}/3 次），清理弹窗后刷新重试...`);
-    await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+    await page.waitForTimeout(2000);
   }
 
-  // 兜底：回到 /app 通过服务器卡片点击进入
-  console.log('🔄 尝试回到 /app 通过服务器卡片进入...');
+  // 仅当直达失败时，回 /app 尝试点进对应 UUID 的服务器（绝不跳 Store）
+  console.log('🔄 尝试从 /app 列表进入目标服务器...');
   await page.goto('https://freemchost.com/app', { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await page.waitForTimeout(2500);
+  await page.waitForTimeout(3000);
   await dismissPopupsIfPresent(page);
 
   const uuidLink = page.locator(`a[href*="${SERVER_UUID}"]`).first();
@@ -188,18 +164,44 @@ async function openServerPageWithRetry(page, serverPageUrl) {
     await uuidLink.click({ force: true });
     await page.waitForTimeout(3500);
     await dismissPopupsIfPresent(page);
-    return true;
-  }
-
-  const firstLink = page.locator('a[href*="/app/servers/"]').first();
-  if (await firstLink.count()) {
-    await firstLink.click({ force: true });
-    await page.waitForTimeout(3500);
-    await dismissPopupsIfPresent(page);
-    return true;
+    if (await isOnServerManagePage(page)) {
+      return true;
+    }
   }
 
   return false;
+}
+
+async function click60HoursInModal(page) {
+  return page.evaluate(() => {
+    const all = Array.from(document.querySelectorAll('div, button, [role="button"], label'));
+    const card = all.find(el => {
+      const txt = (el.innerText || '').toLowerCase();
+      return (
+        txt.includes('60 hours') &&
+        txt.includes('discord boosted renewal') &&
+        el.offsetParent !== null &&
+        el.getBoundingClientRect().height < 260
+      );
+    });
+
+    if (card) {
+      card.scrollIntoView({ block: 'center' });
+      card.click();
+      return true;
+    }
+
+    const fallback = all.find(el => {
+      const txt = (el.textContent || '').trim().toLowerCase();
+      return txt === '60 hours' && el.offsetParent !== null;
+    });
+    if (fallback) {
+      const target = fallback.closest('button, [role="button"]') || fallback;
+      target.click();
+      return true;
+    }
+    return false;
+  });
 }
 
 (async () => {
@@ -251,25 +253,13 @@ async function openServerPageWithRetry(page, serverPageUrl) {
     await page.waitForTimeout(3000);
     console.log('✅ 登录完成，当前 URL:', page.url());
 
-    await openServerPageWithRetry(page, serverPageUrl);
-
-    for (let i = 0; i < 3; i++) {
-      await dismissPopupsIfPresent(page);
-      await ensureBillingTab(page);
-      if (await page.getByText(/renew now/i).first().isVisible().catch(() => false)) break;
-      await page.waitForTimeout(1500);
+    const loaded = await openServerPageStrict(page, serverPageUrl);
+    if (!loaded) {
+      throw new Error('未能进入服务器管理页（可能页面加载失败或跳到了其他页面）');
     }
 
     const beforeInfo = await getExpiryInfo(page);
     console.log(`📌 续期前剩余时间: ${beforeInfo.text}`);
-
-    // 若页面依然报错加载失败，直接退出并推送截图
-    const pageFailed = await page.evaluate(() =>
-      (document.body.innerText || '').toLowerCase().includes("couldn't load this server")
-    );
-    if (pageFailed) {
-      throw new Error("页面持续显示 Couldn't load this server（请检查当前代理节点 NODE_LINK 是否被风控）");
-    }
 
     const renewBtn = page.getByRole('button', { name: /renew now/i }).first();
     if (await renewBtn.count()) {
@@ -279,38 +269,24 @@ async function openServerPageWithRetry(page, serverPageUrl) {
       await page.getByText(/renew now/i).first().click({ force: true });
     }
     console.log('👉 已点击 Renew now');
-    await page.waitForTimeout(2000);
+    await page.waitForTimeout(2500);
 
-    const bodyTextAfterOpen = (await page.evaluate(() => document.body.innerText || '')).toLowerCase();
-    const isLocked = bodyTextAfterOpen.includes('46h before expiry') || bodyTextAfterOpen.includes('come back later');
-
-    // 尝试点击 60 hours 选项
-    const option60 = page.locator('button, [role="button"], label, div').filter({ hasText: /60\s*hours/i }).last();
-    let clicked60 = false;
-    if (await option60.count()) {
-      await option60.scrollIntoViewIfNeeded().catch(() => {});
-      await option60.click({ force: true }).catch(() => {});
-      clicked60 = true;
-      console.log('👉 已点击 60 hours 选项');
+    const modalVisible = await page.getByText(/keep your server online/i).first().isVisible().catch(() => false);
+    if (!modalVisible) {
+      throw new Error('点击 Renew now 后未出现 Keep your server online 续期弹窗');
     }
 
-    // 若弹窗有独立确认/提交按钮，一并触发
-    const confirmBtn = page
-      .locator('button')
-      .filter({ hasText: /^(confirm|renew|claim|activate|continue|submit)(\s+now)?$/i })
-      .last();
-    if (await confirmBtn.isVisible().catch(() => false)) {
-      await confirmBtn.click({ force: true }).catch(() => {});
-      console.log('👉 已点击弹窗确认按钮');
+    const clicked60 = await click60HoursInModal(page);
+    if (!clicked60) {
+      throw new Error('弹窗中未找到 60 hours 续期选项');
     }
+    console.log('👉 已点击 60 hours 选项');
 
     await page.waitForTimeout(5000);
-    await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
-    await page.waitForTimeout(3000);
-    await dismissPopupsIfPresent(page);
-    await ensureBillingTab(page);
 
-    const afterInfo = await getExpiryInfo(page);
+    // 回到目标管理页刷新核对真实剩余时间
+    const reloaded = await openServerPageStrict(page, serverPageUrl);
+    const afterInfo = reloaded ? await getExpiryInfo(page) : { text: '未知', totalMinutes: -1 };
     console.log(`📌 续期后剩余时间: ${afterInfo.text}`);
 
     const shotPath = 'screenshots/renew_result.png';
@@ -325,20 +301,12 @@ async function openServerPageWithRetry(page, serverPageUrl) {
       const msg = `🎉 <b>Freemchost 续期成功！</b>\n续期前: <b>${beforeInfo.text}</b>\n续期后: <b>${afterInfo.text}</b>`;
       await sendTelegramMessage(tgToken, tgChatId, msg);
       await sendTelegramPhoto(tgToken, tgChatId, shotPath, '续期成功截图');
-    } else if (isLocked || (beforeInfo.totalMinutes >= 0 && beforeInfo.totalMinutes > 46 * 60)) {
-      const msg =
-        `⏳ <b>Freemchost 尚未到续期时间</b>\n` +
-        `免费续期需在到期前 46 小时内。\n` +
-        `当前剩余: <b>${afterInfo.text !== '未知' ? afterInfo.text : beforeInfo.text}</b>\n` +
-        `60h 点击尝试: ${clicked60 ? '已执行' : '未找到'}`;
-      await sendTelegramMessage(tgToken, tgChatId, msg);
-      await sendTelegramPhoto(tgToken, tgChatId, shotPath, '当前状态截图');
     } else {
       const errMsg =
         `⚠️ <b>Freemchost 续期未生效</b>\n` +
         `续期前: <b>${beforeInfo.text}</b>\n` +
         `刷新后: <b>${afterInfo.text}</b>\n` +
-        `60h 点击尝试: ${clicked60 ? '已执行' : '未找到'}`;
+        `当前 URL: <code>${page.url()}</code>`;
       await sendTelegramMessage(tgToken, tgChatId, errMsg);
       await sendTelegramPhoto(tgToken, tgChatId, shotPath, '续期未生效截图');
       process.exitCode = 1;
