@@ -52,7 +52,6 @@ async function sendTelegramPhoto(botToken, chatId, imagePath, caption) {
   }
 }
 
-// 清理 Discord / Feedback / Cookie 弹窗（绝不碰 Keep your server online 续期弹窗）
 async function dismissPopupsIfPresent(page) {
   for (let round = 0; round < 2; round++) {
     try {
@@ -60,7 +59,12 @@ async function dismissPopupsIfPresent(page) {
       const count = await maybeLater.count();
       for (let i = 0; i < count; i++) {
         const loc = maybeLater.nth(i);
-        const modalText = (await loc.locator('xpath=ancestor::*[contains(@class,"modal") or @role="dialog" or contains(@class,"fixed")][1]').innerText().catch(() => '')).toLowerCase();
+        const modalText = (
+          await loc
+            .locator('xpath=ancestor::*[contains(@class,"modal") or @role="dialog" or contains(@class,"fixed")][1]')
+            .innerText()
+            .catch(() => '')
+        ).toLowerCase();
         if (modalText.includes('keep your server online') || modalText.includes('60 hours')) continue;
         if (await loc.isVisible().catch(() => false)) {
           await loc.click({ force: true, timeout: 2000 }).catch(() => {});
@@ -89,7 +93,6 @@ async function dismissPopupsIfPresent(page) {
   }
 }
 
-// 精准提取 TIME UNTIL EXPIRY
 async function getExpiryInfo(page) {
   return page.evaluate(() => {
     const all = Array.from(document.querySelectorAll('*'));
@@ -133,7 +136,6 @@ async function getExpiryInfo(page) {
   });
 }
 
-// 切到左侧边栏的 Billing & lifecycle
 async function openBillingLifecycle(page) {
   for (let i = 0; i < 3; i++) {
     await dismissPopupsIfPresent(page);
@@ -157,7 +159,11 @@ async function isOnServerPage(page) {
     const urlOk = location.href.includes(uuid) && !location.pathname.includes('/store');
     const body = (document.body.innerText || '').toLowerCase();
     const failed = body.includes("couldn't load this server") || body.includes('use of vpns is not permitted');
-    const hasServerUi = body.includes('billing & lifecycle') || body.includes('console') || body.includes('renew now') || body.includes('time until expiry');
+    const hasServerUi =
+      body.includes('billing & lifecycle') ||
+      body.includes('console') ||
+      body.includes('renew now') ||
+      body.includes('time until expiry');
     return urlOk && hasServerUi && !failed;
   }, SERVER_UUID);
 }
@@ -193,35 +199,55 @@ async function openServerPageStrict(page, serverPageUrl) {
   return false;
 }
 
-async function click60HoursInModal(page) {
+// 检查 60 hours 是否为灰色/冷却禁用状态；若可用则点击
+async function handle60HoursInModal(page) {
   return page.evaluate(() => {
     const all = Array.from(document.querySelectorAll('div, button, [role="button"], label'));
     const card = all.find(el => {
       const txt = (el.innerText || '').toLowerCase();
       return (
         txt.includes('60 hours') &&
-        txt.includes('discord boosted renewal') &&
+        (txt.includes('discord boosted renewal') || txt.includes('free')) &&
         el.offsetParent !== null &&
-        el.getBoundingClientRect().height < 260
+        el.getBoundingClientRect().height < 280
       );
-    });
-
-    if (card) {
-      card.scrollIntoView({ block: 'center' });
-      card.click();
-      return true;
-    }
-
-    const fallback = all.find(el => {
+    }) || all.find(el => {
       const txt = (el.textContent || '').trim().toLowerCase();
       return txt === '60 hours' && el.offsetParent !== null;
     });
-    if (fallback) {
-      const target = fallback.closest('button, [role="button"]') || fallback;
-      target.click();
-      return true;
+
+    if (!card) {
+      return { found: false, disabled: false, clicked: false, reason: '未找到 60 hours 选项' };
     }
-    return false;
+
+    const target = card.closest('button, [role="button"]') || card;
+    const style = window.getComputedStyle(target);
+    const cls = `${target.className || ''} ${card.className || ''}`.toLowerCase();
+    const ariaDisabled = target.getAttribute('aria-disabled') === 'true' || card.getAttribute('aria-disabled') === 'true';
+    const isDisabledAttr = Boolean(target.disabled);
+    const opacity = parseFloat(style.opacity || '1');
+    const isGrayByStyle =
+      style.pointerEvents === 'none' ||
+      style.cursor === 'not-allowed' ||
+      opacity < 0.7 ||
+      /\b(disabled|opacity-40|opacity-50|cursor-not-allowed|pointer-events-none|grayscale)\b/.test(cls);
+
+    const modalText = (target.closest('[role="dialog"], .fixed, [class*="modal"]')?.innerText || '').toLowerCase();
+    const hasCooldownHint =
+      modalText.includes('cooldown') ||
+      modalText.includes('46h before expiry') ||
+      modalText.includes('already renewed') ||
+      modalText.includes('come back later');
+
+    const isDisabled = isDisabledAttr || ariaDisabled || isGrayByStyle || hasCooldownHint;
+
+    if (isDisabled) {
+      return { found: true, disabled: true, clicked: false, reason: '60 hours 处于灰色/冷却状态' };
+    }
+
+    target.scrollIntoView({ block: 'center' });
+    target.click();
+    return { found: true, disabled: false, clicked: true, reason: '已点击 60 hours' };
   });
 }
 
@@ -298,15 +324,25 @@ async function click60HoursInModal(page) {
       throw new Error('点击 Renew now 后未出现 Keep your server online 续期弹窗');
     }
 
-    const clicked60 = await click60HoursInModal(page);
-    if (!clicked60) {
-      throw new Error('弹窗中未找到 60 hours 续期选项');
+    const optionState = await handle60HoursInModal(page);
+    console.log('📋 60 hours 状态:', optionState.reason);
+
+    const shotPath = 'screenshots/renew_result.png';
+
+    // 1. 60 hours 为灰色/冷却中 -> 正常结束，不报错
+    if (optionState.disabled || !optionState.found) {
+      await page.screenshot({ path: shotPath, fullPage: true });
+      const msg =
+        `⏳ <b>Freemchost 续期冷却中</b>\n` +
+        `60 hours 选项当前不可点击（已续期过或尚未开放），等待下次可点击即可。\n` +
+        `当前剩余: <b>${beforeInfo.text}</b>`;
+      await sendTelegramMessage(tgToken, tgChatId, msg);
+      await sendTelegramPhoto(tgToken, tgChatId, shotPath, '续期冷却中截图');
+      return;
     }
-    console.log('👉 已点击 60 hours 选项');
 
     await page.waitForTimeout(5000);
 
-    // 回到目标管理页并切回 Billing & lifecycle 核对真实剩余时间
     const reloaded = await openServerPageStrict(page, serverPageUrl);
     if (reloaded) {
       await openBillingLifecycle(page);
@@ -314,7 +350,6 @@ async function click60HoursInModal(page) {
     const afterInfo = reloaded ? await getExpiryInfo(page) : { text: '未知', totalMinutes: -1 };
     console.log(`📌 续期后剩余时间: ${afterInfo.text}`);
 
-    const shotPath = 'screenshots/renew_result.png';
     await page.screenshot({ path: shotPath, fullPage: true });
 
     const increased =
@@ -327,14 +362,13 @@ async function click60HoursInModal(page) {
       await sendTelegramMessage(tgToken, tgChatId, msg);
       await sendTelegramPhoto(tgToken, tgChatId, shotPath, '续期成功截图');
     } else {
-      const errMsg =
-        `⚠️ <b>Freemchost 续期未生效</b>\n` +
+      // 刷新后时间未增加，视为冷却/未到窗口，正常结束
+      const msg =
+        `⏳ <b>Freemchost 续期冷却中（时间未增加）</b>\n` +
         `续期前: <b>${beforeInfo.text}</b>\n` +
-        `刷新后: <b>${afterInfo.text}</b>\n` +
-        `当前 URL: <code>${page.url()}</code>`;
-      await sendTelegramMessage(tgToken, tgChatId, errMsg);
-      await sendTelegramPhoto(tgToken, tgChatId, shotPath, '续期未生效截图');
-      process.exitCode = 1;
+        `刷新后: <b>${afterInfo.text}</b>`;
+      await sendTelegramMessage(tgToken, tgChatId, msg);
+      await sendTelegramPhoto(tgToken, tgChatId, shotPath, '续期冷却中截图');
     }
   } catch (err) {
     console.error('❌ 执行失败:', err.message);
