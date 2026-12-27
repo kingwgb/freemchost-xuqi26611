@@ -199,56 +199,35 @@ async function openServerPageStrict(page, serverPageUrl) {
   return false;
 }
 
-// 检查 60 hours 是否为灰色/冷却禁用状态；若可用则点击
-async function handle60HoursInModal(page) {
-  return page.evaluate(() => {
-    const all = Array.from(document.querySelectorAll('div, button, [role="button"], label'));
-    const card = all.find(el => {
-      const txt = (el.innerText || '').toLowerCase();
-      return (
-        txt.includes('60 hours') &&
-        (txt.includes('discord boosted renewal') || txt.includes('free')) &&
-        el.offsetParent !== null &&
-        el.getBoundingClientRect().height < 280
-      );
-    }) || all.find(el => {
-      const txt = (el.textContent || '').trim().toLowerCase();
-      return txt === '60 hours' && el.offsetParent !== null;
-    });
+// 每次都直接尝试点击 60 hours 卡片（不做预判禁用，点完看反馈）
+async function click60HoursDirect(page) {
+  const cardLocator = page
+    .locator('div, button, [role="button"], label')
+    .filter({ hasText: /60\s*hours/i })
+    .filter({ hasText: /discord boosted renewal|free/i });
 
-    if (!card) {
-      return { found: false, disabled: false, clicked: false, reason: '未找到 60 hours 选项' };
-    }
+  const count = await cardLocator.count();
+  for (let i = count - 1; i >= 0; i--) {
+    const loc = cardLocator.nth(i);
+    if (!(await loc.isVisible().catch(() => false))) continue;
+    const box = await loc.boundingBox().catch(() => null);
+    if (!box || box.height > 320 || box.width < 150) continue;
 
-    const target = card.closest('button, [role="button"]') || card;
-    const style = window.getComputedStyle(target);
-    const cls = `${target.className || ''} ${card.className || ''}`.toLowerCase();
-    const ariaDisabled = target.getAttribute('aria-disabled') === 'true' || card.getAttribute('aria-disabled') === 'true';
-    const isDisabledAttr = Boolean(target.disabled);
-    const opacity = parseFloat(style.opacity || '1');
-    const isGrayByStyle =
-      style.pointerEvents === 'none' ||
-      style.cursor === 'not-allowed' ||
-      opacity < 0.7 ||
-      /\b(disabled|opacity-40|opacity-50|cursor-not-allowed|pointer-events-none|grayscale)\b/.test(cls);
+    await loc.scrollIntoViewIfNeeded().catch(() => {});
+    await loc.click({ force: true, timeout: 4000 }).catch(() => {});
+    await page.waitForTimeout(400);
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2).catch(() => {});
+    return true;
+  }
 
-    const modalText = (target.closest('[role="dialog"], .fixed, [class*="modal"]')?.innerText || '').toLowerCase();
-    const hasCooldownHint =
-      modalText.includes('cooldown') ||
-      modalText.includes('46h before expiry') ||
-      modalText.includes('already renewed') ||
-      modalText.includes('come back later');
+  const textLoc = page.getByText(/60\s*hours/i).last();
+  if (await textLoc.isVisible().catch(() => false)) {
+    await textLoc.scrollIntoViewIfNeeded().catch(() => {});
+    await textLoc.click({ force: true, timeout: 4000 }).catch(() => {});
+    return true;
+  }
 
-    const isDisabled = isDisabledAttr || ariaDisabled || isGrayByStyle || hasCooldownHint;
-
-    if (isDisabled) {
-      return { found: true, disabled: true, clicked: false, reason: '60 hours 处于灰色/冷却状态' };
-    }
-
-    target.scrollIntoView({ block: 'center' });
-    target.click();
-    return { found: true, disabled: false, clicked: true, reason: '已点击 60 hours' };
-  });
+  return false;
 }
 
 (async () => {
@@ -324,24 +303,21 @@ async function handle60HoursInModal(page) {
       throw new Error('点击 Renew now 后未出现 Keep your server online 续期弹窗');
     }
 
-    const optionState = await handle60HoursInModal(page);
-    console.log('📋 60 hours 状态:', optionState.reason);
-
-    const shotPath = 'screenshots/renew_result.png';
-
-    // 1. 60 hours 为灰色/冷却中 -> 正常结束，不报错
-    if (optionState.disabled || !optionState.found) {
-      await page.screenshot({ path: shotPath, fullPage: true });
-      const msg =
-        `⏳ <b>Freemchost 续期冷却中</b>\n` +
-        `60 hours 选项当前不可点击（已续期过或尚未开放），等待下次可点击即可。\n` +
-        `当前剩余: <b>${beforeInfo.text}</b>`;
-      await sendTelegramMessage(tgToken, tgChatId, msg);
-      await sendTelegramPhoto(tgToken, tgChatId, shotPath, '续期冷却中截图');
-      return;
+    const clicked60 = await click60HoursDirect(page);
+    if (!clicked60) {
+      throw new Error('弹窗中未找到 60 hours 续期选项');
     }
+    console.log('👉 已尝试点击 60 hours 选项');
 
-    await page.waitForTimeout(5000);
+    await page.waitForTimeout(2500);
+    const modalTextAfterClick = (await page.evaluate(() => document.body.innerText || '')).toLowerCase();
+    const looksCooling =
+      modalTextAfterClick.includes('cooldown') ||
+      modalTextAfterClick.includes('already renewed') ||
+      modalTextAfterClick.includes('46h before expiry') ||
+      modalTextAfterClick.includes('come back later');
+
+    await page.waitForTimeout(4500);
 
     const reloaded = await openServerPageStrict(page, serverPageUrl);
     if (reloaded) {
@@ -350,6 +326,7 @@ async function handle60HoursInModal(page) {
     const afterInfo = reloaded ? await getExpiryInfo(page) : { text: '未知', totalMinutes: -1 };
     console.log(`📌 续期后剩余时间: ${afterInfo.text}`);
 
+    const shotPath = 'screenshots/renew_result.png';
     await page.screenshot({ path: shotPath, fullPage: true });
 
     const increased =
@@ -362,11 +339,12 @@ async function handle60HoursInModal(page) {
       await sendTelegramMessage(tgToken, tgChatId, msg);
       await sendTelegramPhoto(tgToken, tgChatId, shotPath, '续期成功截图');
     } else {
-      // 刷新后时间未增加，视为冷却/未到窗口，正常结束
       const msg =
-        `⏳ <b>Freemchost 续期冷却中（时间未增加）</b>\n` +
+        `⏳ <b>Freemchost 续期冷却中</b>\n` +
+        `已尝试点击 60 hours，当前剩余时间未增加（可能为灰色冷却或未到生效窗口）。\n` +
         `续期前: <b>${beforeInfo.text}</b>\n` +
-        `刷新后: <b>${afterInfo.text}</b>`;
+        `刷新后: <b>${afterInfo.text}</b>` +
+        (looksCooling ? '\n提示: 检测到冷却/限制文案' : '');
       await sendTelegramMessage(tgToken, tgChatId, msg);
       await sendTelegramPhoto(tgToken, tgChatId, shotPath, '续期冷却中截图');
     }
