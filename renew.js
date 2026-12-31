@@ -6,6 +6,7 @@ if (!fs.existsSync('screenshots')) {
 }
 
 const DEFAULT_SERVER_URL = 'https://freemchost.com/app/servers/ab711f87-b7d6-4af1-9223-73102d0b50f4?tab=manage';
+const CONSOLE_URL = 'https://freemchost.com/app/servers/ab711f87-b7d6-4af1-9223-73102d0b50f4';
 const SERVER_UUID = 'ab711f87-b7d6-4af1-9223-73102d0b50f4';
 
 async function sendTelegramMessage(botToken, chatId, text) {
@@ -199,7 +200,6 @@ async function openServerPageStrict(page, serverPageUrl) {
   return false;
 }
 
-// 每次都直接尝试点击 60 hours 卡片（不做预判禁用，点完看反馈）
 async function click60HoursDirect(page) {
   const cardLocator = page
     .locator('div, button, [role="button"], label')
@@ -228,6 +228,42 @@ async function click60HoursDirect(page) {
   }
 
   return false;
+}
+
+// 额外动作：进入控制面板并点击黄色 Online ... Reset 中的 Reset
+async function clickConsoleOnlineReset(page) {
+  try {
+    console.log('🖥️ 正在进入控制面板:', CONSOLE_URL);
+    await page.goto(CONSOLE_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForTimeout(3500);
+    await dismissPopupsIfPresent(page);
+
+    const resetTarget = page.locator('button, a, span, div').filter({ hasText: /^reset$/i });
+    const count = await resetTarget.count();
+    for (let i = 0; i < count; i++) {
+      const loc = resetTarget.nth(i);
+      if (!(await loc.isVisible().catch(() => false))) continue;
+      const parentText = (await loc.locator('xpath=ancestor::*[1]').innerText().catch(() => '')).toLowerCase();
+      if (parentText.includes('online')) {
+        await loc.scrollIntoViewIfNeeded().catch(() => {});
+        await loc.click({ force: true, timeout: 4000 }).catch(() => {});
+        console.log('🔄 已点击 Online 状态旁的黄色 Reset 按钮！');
+        await page.waitForTimeout(1500);
+        return;
+      }
+    }
+
+    const fallback = page.getByText(/^reset$/i).first();
+    if (await fallback.isVisible().catch(() => false)) {
+      await fallback.click({ force: true, timeout: 4000 }).catch(() => {});
+      console.log('🔄 已点击 Reset 按钮（兜底匹配）！');
+      await page.waitForTimeout(1500);
+    } else {
+      console.log('⚠️ 控制面板中未找到 Reset 按钮');
+    }
+  } catch (err) {
+    console.log('⚠️ 点击控制面板 Reset 时出错（已忽略）:', err.message);
+  }
 }
 
 (async () => {
@@ -348,6 +384,8 @@ async function click60HoursDirect(page) {
       await sendTelegramMessage(tgToken, tgChatId, msg);
       await sendTelegramPhoto(tgToken, tgChatId, shotPath, '续期冷却中截图');
     }
+
+    await clickConsoleOnlineReset(page);
   } catch (err) {
     console.error('❌ 执行失败:', err.message);
     const errShot = 'screenshots/renew_error.png';
