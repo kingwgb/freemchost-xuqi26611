@@ -2,7 +2,7 @@ name: Freemchost Auto Renew Permanent
 
 on:
   schedule:
-    - cron: '20 10 * * *'
+    - cron: '20 */12 * * *'
   workflow_dispatch:
 
 permissions:
